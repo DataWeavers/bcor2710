@@ -109,6 +109,17 @@ table.data tbody tr:last-child td{border-bottom:none}
 .dbpick{display:block;margin:0 0 14px}
 .dbpick select{width:100%;font:500 13.5px var(--sans);padding:7px 8px;border:1px solid var(--rule);border-radius:5px;background:var(--surface);color:var(--ink)}
 .warn{font-size:12.5px;color:var(--err);margin:6px 0 0}
+.who{margin-left:auto;font-size:12.5px;color:var(--ink-faint);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.lk{background:none;border:0;padding:0;font:inherit;color:var(--accent,#2f4a7d);text-decoration:underline;cursor:pointer}
+.ovl{position:fixed;inset:0;background:rgba(20,28,45,.5);display:flex;align-items:center;justify-content:center;z-index:50;padding:16px}
+.ovl .card{background:var(--surface,#fff);border-radius:10px;padding:20px 24px;max-width:520px;width:100%;box-shadow:0 10px 40px rgba(0,0,0,.3)}
+.ovl h2{margin:0 0 8px;font-size:18px}
+.ovl .fld{display:block;font-weight:600;font-size:13px;margin:10px 0}
+.ovl .fld input{display:block;width:100%;margin-top:4px;padding:8px 10px;font:inherit;border:1px solid var(--rule);border-radius:6px}
+.ovl .row{display:flex;gap:14px;align-items:center;margin-top:14px}
+.ovl .b.pri{background:var(--accent,#2f4a7d);color:#fff}
+table.rcpt{width:100%;margin-top:8px}
+table.rcpt th{text-align:left;font-weight:600;white-space:normal;padding-right:12px}
 .err{background:var(--err-soft);color:var(--err);border:1px solid var(--err);border-radius:6px;padding:10px 14px;font-size:14px}
 .note{color:var(--ink-soft);margin:0}
 
@@ -196,6 +207,7 @@ pre.log{margin:0;padding:10px 12px;border-top:1px solid var(--rule-soft);font:12
   <header class="top">
     <h1>SQL Lab</h1>
     <span class="dbname" id="dbname">Loading…</span>
+    <span class="who" id="who"></span>
   </header>
 
   <aside>
@@ -213,7 +225,7 @@ pre.log{margin:0;padding:10px 12px;border-top:1px solid var(--rule-soft);font:12
       <button class="b" id="download" type="button">Download my copy</button>
       <button class="b" id="reset" type="button">Reset to original</button>
     </div>
-    <p class="hint">Everything runs in this browser tab. Nothing is uploaded, and changes are lost when you close the tab unless you download your copy.</p>
+    <p class="hint">Everything runs in this browser tab. Nothing is uploaded, and changes are lost when you close the tab unless you download your copy. The copy carries your name and a record of how it was built.</p>
   </aside>
 
   <main>
@@ -861,6 +873,7 @@ function run(){
   var ta = $('#sql'), out = $('#results');
   var sql = (ta.selectionStart !== ta.selectionEnd) ? ta.value.slice(ta.selectionStart, ta.selectionEnd) : ta.value;
   if (!sql.trim()) return;
+  recRun(sql);
   out.replaceChildren();
   var before = stateSig(), t0 = performance.now();
   /* one statement at a time, so a SELECT that finds nothing still shows its columns and "0 rows" */
@@ -932,6 +945,7 @@ function loadBuiltIn(key){
   $('#dbname').textContent = dbLabel; $('#reset').textContent = 'Reset to original';
   $('#dbpick').value = key;
   resetView(); restoreQueryText(spec.starter); refreshAll();
+  recStart('new');
 }
 
 var fileBytes = null, fileName = '';
@@ -953,6 +967,7 @@ function loadFile(bytes, name){
       schema.length ? 'SELECT *\nFROM ' + schema[0].name + ';' : ''].join('\n');
     saveQueryText();
   }
+  recStart('file', name);
 }
 
 function showWarn(msg){ var w = $('#pickwarn'); w.textContent = msg; w.hidden = false; }
@@ -1000,9 +1015,12 @@ function boot(){
   $('#not-crow').addEventListener('click', function(){ setNotation('crow'); });
   $('#arrange').addEventListener('click', function(){ pos = {}; design.pos = {}; renderDiagram(); persistLayout(); });
   $('#sql').addEventListener('input', saveQueryText);
+  $('#sql').addEventListener('paste', recPaste);
+  ['keydown','pointerdown'].forEach(function(ev){ document.addEventListener(ev, touch, true); });
   $('#sql').addEventListener('keydown', function(e){ if ((e.ctrlKey||e.metaKey) && e.key==='Enter'){ e.preventDefault(); saveQueryText(); run(); } });
   $('#run').addEventListener('click', function(){ saveQueryText(); run(); });
   $('#reset').addEventListener('click', function(){
+    recEvent('reset');
     if (fromFile) openDb(fileBytes);
     else if (baseBytes) openDb(baseBytes);
     else openDb(null);
@@ -1010,6 +1028,7 @@ function boot(){
   });
   $('#download').addEventListener('click', function(){
     var name = fromFile ? fileName : BUILTIN[dbKey].file;
+    stampDb();
     saveFile(name, new Blob([exportDb()], {type:'application/x-sqlite3'}));
     dirty = false;
   });
@@ -1044,7 +1063,7 @@ function boot(){
     rd.readAsArrayBuffer(f); e.target.value = '';
   });
   $('#savesql').addEventListener('click', function(){
-    saveFile('my-queries.sql', new Blob([$('#sql').value], {type:'text/plain'}));
+    saveFile('my-queries.sql', new Blob([stampSqlText($('#sql').value)], {type:'text/plain'}));
   });
   $('#opensql').addEventListener('change', function(e){
     var f = e.target.files[0]; if (!f) return;
@@ -1063,7 +1082,217 @@ function boot(){
   } catch(e){}
   loadBuiltIn(start);
   select(tab || (start === 'bluff' ? 'rel' : 'design'));
+  initRecord();
 }
+
+/* ======================= Record: who built this, and how =======================
+   The file a student downloads carries an owner stamp and a tamper-evident build log
+   (inside the hidden _sqllab_design table). Nothing is sent anywhere. The log keeps sizes,
+   times and fingerprints of what was typed or pasted, not the text itself. */
+var REC = {owner:null, events:[], tip:'', custody:[], fileOwner:null, act:0, last:0, runHash:'', nRuns:0, src:'new'};
+var RECV = 4, REC_GENESIS = '';
+var OWNER_KEY = 'sqllab:owner';
+function nameKey(f, l){ return (String(f) + ' ' + String(l)).toLowerCase().replace(/\s+/g, ' ').trim(); }
+
+/* SHA-256 (synchronous, so the log can be chained as events happen) */
+var SHA_K = [], SHA_H = [];
+(function(){
+  var p = [], c = 2, i;
+  while (p.length < 64){ if (p.every(function(q){ return c % q; })) p.push(c); c++; }
+  for (i = 0; i < 64; i++){ var r = Math.cbrt(p[i]); SHA_K[i] = Math.floor((r - Math.floor(r)) * 4294967296) | 0; }
+  for (i = 0; i < 8; i++){ var s = Math.sqrt(p[i]); SHA_H[i] = Math.floor((s - Math.floor(s)) * 4294967296) | 0; }
+})();
+function sha256(str){
+  var m = new TextEncoder().encode(str), l = m.length, n = ((l + 8) >> 6) + 1, w = new Uint32Array(n * 16), i, b;
+  for (i = 0; i < l; i++) w[i >> 2] |= m[i] << (24 - (i & 3) * 8);
+  w[l >> 2] |= 0x80 << (24 - (l & 3) * 8);
+  w[n * 16 - 1] = l * 8;
+  function ror(x, k){ return (x >>> k) | (x << (32 - k)); }
+  var H = SHA_H.slice(), W = new Array(64);
+  for (b = 0; b < n; b++){
+    for (i = 0; i < 16; i++) W[i] = w[b * 16 + i] | 0;
+    for (i = 16; i < 64; i++){
+      var s0 = ror(W[i - 15], 7) ^ ror(W[i - 15], 18) ^ (W[i - 15] >>> 3), s1 = ror(W[i - 2], 17) ^ ror(W[i - 2], 19) ^ (W[i - 2] >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
+    }
+    var a = H[0], bb = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], hh = H[7];
+    for (i = 0; i < 64; i++){
+      var S1 = ror(e, 6) ^ ror(e, 11) ^ ror(e, 25), ch = (e & f) ^ (~e & g), t1 = (hh + S1 + ch + SHA_K[i] + W[i]) | 0;
+      var S0 = ror(a, 2) ^ ror(a, 13) ^ ror(a, 22), mj = (a & bb) ^ (a & c) ^ (bb & c), t2 = (S0 + mj) | 0;
+      hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = bb; bb = a; a = (t1 + t2) | 0;
+    }
+    H[0] = (H[0] + a) | 0; H[1] = (H[1] + bb) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
+    H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + hh) | 0;
+  }
+  return H.map(function(x){ return ('00000000' + (x >>> 0).toString(16)).slice(-8); }).join('');
+}
+REC_GENESIS = sha256('sqllab');
+REC.tip = REC_GENESIS;
+
+function nowS(){ return Math.floor(Date.now() / 1000); }
+function normSql(s){ return String(s).replace(/--[^\n]*/g, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\s+/g, ' ').trim().toLowerCase(); }
+function fp(s){ return sha256(normSql(s)).slice(0, 12); }
+
+/* active time: seconds with the page in use (gaps over a minute count as a minute) */
+function touch(){
+  var t = Date.now();
+  if (REC.last) REC.act += Math.min(t - REC.last, 60000) / 1000;
+  REC.last = t;
+}
+
+function recEvent(kind, d){
+  if (REC.events.length >= 3000 && kind === 'run') return;
+  touch();
+  var e = {t: nowS(), k: kind, a: Math.round(REC.act), d: d || {}};
+  e.h = sha256(REC.tip + '|' + JSON.stringify({t: e.t, k: e.k, a: e.a, d: e.d}));
+  REC.tip = e.h; REC.events.push(e);
+}
+
+function getOwner(){
+  try { var o = JSON.parse(localStorage.getItem(OWNER_KEY) || 'null'); if (o && o.name && o.id) return o; } catch(e){}
+  return REC.owner;
+}
+REC.owner = getOwner();
+
+function readMeta(){
+  var out = {};
+  try {
+    if (!metaExists()) return out;
+    rows('SELECT key, value FROM ' + META).forEach(function(r){ try { out[r.key] = JSON.parse(r.value); } catch(e){} });
+  } catch(e){}
+  return out;
+}
+function reconcile(){
+  var o = REC.owner, f = REC.fileOwner;
+  if (o && f && f.id !== o.id && !REC.custody.some(function(c){ return c.id === f.id; })){
+    REC.custody.push({id: f.id, name: f.name, t: nowS()});
+    recEvent('foreign', {id: f.id});
+  }
+}
+/* a database was just loaded: a new empty one starts a fresh log, a file continues the log it carries */
+function recStart(src, name){
+  REC.src = src; REC.fileOwner = null; REC.custody = []; REC.tip = REC_GENESIS; REC.events = []; REC.act = 0; REC.last = 0; REC.runHash = '';
+  if (src === 'file'){
+    var m = readMeta();
+    if (m.events && m.events.length){ REC.events = m.events; REC.tip = m.events[m.events.length - 1].h || REC_GENESIS; REC.act = m.events[m.events.length - 1].a || 0; }
+    if (m.custody) REC.custody = m.custody;
+    if (m.owner && m.owner.id) REC.fileOwner = m.owner;
+  }
+  recEvent('start', src === 'file' ? {src: 'file', f: String(name || '').slice(0, 60), n: schema.length} : {src: 'new'});
+  reconcile();
+  renderWho();
+}
+function recRun(sql){
+  var f = fp(sql);
+  if (f === REC.runHash) return;
+  REC.runHash = f; REC.nRuns++;
+  recEvent('run', {n: sql.length, h: f});
+}
+function recPaste(e){
+  var txt = '';
+  try { txt = (e.clipboardData || window.clipboardData).getData('text') || ''; } catch(x){}
+  if (!txt.trim()) return;
+  recEvent('paste', {n: txt.length, ct: (txt.match(/create\s+table/gi) || []).length, h: fp(txt)});
+}
+function recDesign(stmts){
+  recEvent('design', {n: stmts.length, s: stmts.slice(0, 4).map(function(s){ return String(s).replace(/\s+/g, ' ').slice(0, 40); })});
+}
+function schemaFp(){
+  return sha256(schema.map(function(t){ return t.name.toLowerCase() + ':' + t.cols.map(function(c){ return c.name.toLowerCase(); }).sort().join(','); }).sort().join(';')).slice(0, 16);
+}
+/* write the stamp and the log into the database just before it is exported */
+function stampDb(){
+  reconcile();
+  recEvent('save', {tb: schema.length, sh: schemaFp(), id: REC.owner ? REC.owner.id : ''});
+  var o = REC.owner || {name: '(not stamped)', id: ''};
+  db.run('CREATE TABLE IF NOT EXISTS ' + META + ' (key TEXT PRIMARY KEY, value TEXT)');
+  var put = function(k, v){ db.run('INSERT OR REPLACE INTO ' + META + ' (key, value) VALUES (?, ?)', [k, JSON.stringify(v)]); };
+  put('owner', {name: o.name, id: o.id, v: RECV});
+  put('custody', REC.custody);
+  put('events', REC.events);
+}
+
+/* ---------- owner box, receipt, header ---------- */
+function openModal(kids){
+  var ov = h('div', {class: 'ovl', role: 'dialog', 'aria-modal': 'true'}, h('div', {class: 'card'}, kids));
+  document.body.append(ov); return ov;
+}
+function renderWho(){
+  var w = $('#who'); if (!w) return;
+  var o = REC.owner;
+  w.replaceChildren(
+    h('span', {text: o ? 'Building as ' + o.name : 'Not stamped'}),
+    h('button', {class: 'lk', type: 'button', onclick: askOwner}, o ? 'Change' : 'Add my name'),
+    h('button', {class: 'lk', type: 'button', onclick: showReceipt}, 'What this file records'));
+}
+var NOTICE = 'SQL Lab saves your name and other metadata inside the file you download.';
+function askOwner(){
+  var first = !REC.owner;
+  var o0 = REC.owner || {}, parts = String(o0.name || '').trim().split(/\s+/);
+  var fn0 = o0.first || (o0.name ? parts[0] : ''), ln0 = o0.last || (o0.name ? parts.slice(1).join(' ') : '');
+  var fnEl = h('input', {type: 'text', id: 'ownFirst', autocomplete: 'given-name', value: fn0});
+  var lnEl = h('input', {type: 'text', id: 'ownLast', autocomplete: 'family-name', value: ln0});
+  var msg = h('p', {class: 'warn', role: 'alert', hidden: 'hidden'});
+  var ov;
+  function save(){
+    var f = fnEl.value.trim(), l = lnEl.value.trim(), i = nameKey(f, l);
+    if (!f || !l){ msg.textContent = 'Enter your first name and your last name.'; msg.hidden = false; return; }
+    var changed = REC.owner && REC.owner.id !== i;
+    REC.owner = {name: f + ' ' + l, first: f, last: l, id: i};
+    try { localStorage.setItem(OWNER_KEY, JSON.stringify(REC.owner)); } catch(e){}
+    recEvent('owner', {id: i, ch: changed ? 1 : 0});
+    reconcile(); renderWho(); ov.remove(); dirty = true;
+  }
+  ov = openModal([
+    h('h2', {text: first ? 'Before you start' : 'Your name'}),
+    h('p', {text: NOTICE}),
+    h('label', {class: 'fld', for: 'ownFirst'}, 'First name', fnEl),
+    h('label', {class: 'fld', for: 'ownLast'}, 'Last name', lnEl),
+    msg,
+    h('div', {class: 'row'}, h('button', {class: 'b pri', type: 'button', onclick: save}, first ? 'Start' : 'Save'),
+      h('button', {class: 'lk', type: 'button', onclick: function(){ ov.remove(); }}, first ? 'Skip for now' : 'Cancel'))]);
+  fnEl.focus();
+}
+function recSummary(){
+  var ev = REC.events, k = {}, i;
+  ev.forEach(function(e){ k[e.k] = (k[e.k] || 0) + 1; });
+  var pastes = ev.filter(function(e){ return e.k === 'paste'; });
+  return {
+    events: ev.length, design: k.design || 0, runs: k.run || 0, pastes: pastes.length,
+    biggest: pastes.reduce(function(m, e){ return Math.max(m, e.d.n || 0); }, 0),
+    pastedTables: pastes.reduce(function(s, e){ return s + (e.d.ct || 0); }, 0),
+    minutes: Math.round(REC.act / 60), first: ev.length ? ev[0].t : 0, last: ev.length ? ev[ev.length - 1].t : 0
+  };
+}
+function showReceipt(){
+  var s = recSummary(), o = REC.owner;
+  function fmt(t){ return t ? new Date(t * 1000).toLocaleString() : 'n/a'; }
+  var rowsEl = [
+    ['Owner', o ? o.name : 'not stamped'],
+    ['First activity in this log', fmt(s.first)], ['Latest', fmt(s.last)],
+    ['Time working', s.minutes + ' min'], ['Design steps', s.design],
+    ['Different queries run', s.runs], ['Pastes into the SQL box', s.pastes + (s.pastes ? ' (largest ' + s.biggest + ' characters; ' + s.pastedTables + ' CREATE TABLE)' : '')],
+    ['Passed through other owners', REC.custody.length ? REC.custody.map(function(c){ return c.name; }).join(', ') : 'none']
+  ].map(function(r){ return h('tr', null, h('th', {scope: 'row', text: r[0]}), h('td', {text: String(r[1])})); });
+  var ov = openModal([h('h2', {text: 'What this file records'}), h('p', {text: NOTICE}),
+    h('table', {class: 'data rcpt'}, h('tbody', null, rowsEl)),
+    h('div', {class: 'row'}, h('button', {class: 'b', type: 'button', onclick: function(){ ov.remove(); }}, 'Close'))]);
+}
+/* saved .sql files carry a stamp line; stamps from other owners are kept, so a copied file shows where it came from */
+var STAMP_RE = /^-- sqllab-stamp: .*$/;
+function stampSqlText(text){
+  var lines = String(text).split('\n'), keep = [], i = 0, o = REC.owner;
+  while (i < lines.length && (STAMP_RE.test(lines[i]) || lines[i].trim() === '')){ if (STAMP_RE.test(lines[i])) keep.push(lines[i]); i++; }
+  var body = lines.slice(i).join('\n');
+  var mine = o ? '-- sqllab-stamp: ' + o.name + ' | ' + new Date().toISOString().slice(0, 10) + ' | ' + fp(body) : '-- sqllab-stamp: (not stamped)';
+  var others = keep.filter(function(l){ return !o || l.indexOf('-- sqllab-stamp: ' + o.name + ' |') !== 0; });
+  return [mine].concat(others).join('\n') + '\n\n' + body;
+}
+function initRecord(){
+  renderWho();
+  if (!REC.owner && typeof selfTest !== 'function') askOwner();
+}
+
 
 /* ======================= Design: build tables and relationships without SQL ======================= */
 /* Every change is real SQL: CREATE TABLE for a new table, and SQLite's safe rebuild
@@ -1105,6 +1334,7 @@ function saveDesign(){
   dirty = true;
 }
 function logSql(stmts){
+  recDesign(stmts);
   stmts.forEach(function(s){ sqlLog.push(s); });
   if (sqlLog.length > 60) sqlLog = sqlLog.slice(-60);
 }

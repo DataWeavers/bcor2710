@@ -17,6 +17,10 @@ Open `index.html` from the Pages link for this folder, or open the file itself i
 - **Save queries (.sql)** and **Open queries (.sql)** move query text between computers. Query text is also kept in the browser automatically.
 - **Copy schema for AI** copies the table definitions only (no data rows) to paste into an AI tool.
 
+## Your name and what the file records
+
+The first time the lab opens in a browser it asks for a first name and a last name (or "Skip for now"). **Download my copy** then saves, inside the .db file: the owner's name, who else's file it passed through, and a build log with timestamps, active time, design steps, queries run, and pastes into the SQL box (sizes and fingerprints, not the text). The log is chained with SHA-256 so edits to it can be detected. **Save queries (.sql)** adds a stamp line at the top. **What this file records** in the page header shows the student exactly what is saved. Nothing is sent anywhere; the instructor reads it from submitted files with `sqllab_checker.py`.
+
 ## Checking a browser
 
 `check.html` is the same page with a built-in test. It includes the Bluff Trail Outfitters data for testing and runs 25 checks when it opens and lists PASS or FAIL at the top. Use it on a new computer or browser before class.
