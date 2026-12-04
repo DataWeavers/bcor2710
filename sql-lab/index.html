@@ -52,6 +52,8 @@ button.b:hover,label.b:hover{background:var(--sunk)}
 button.primary{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
 button.primary:hover{background:var(--accent);filter:brightness(1.1)}
 .hint{font-size:12.5px;color:var(--ink-faint);margin:10px 0 0}
+.savestat.un{color:var(--ink);font-weight:600}
+.savestat.bad{color:var(--err)}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 main{min-width:0}
 [role=tablist]{display:flex;gap:2px;border-bottom:1px solid var(--rule);margin-bottom:14px}
@@ -221,11 +223,13 @@ pre.log{margin:0;padding:10px 12px;border-top:1px solid var(--rule-soft);font:12
     <h2>Tables</h2>
     <ul class="tlist" id="tlist"></ul>
     <div class="btns">
+      <button class="b" id="save" type="button" title="Save to the same file (Ctrl/⌘ + S)">Save</button>
       <label class="b" for="openfile">Open a database file<input id="openfile" type="file" accept=".db,.sqlite,.sqlite3,.s3db" hidden></label>
       <button class="b" id="download" type="button">Download my copy</button>
       <button class="b" id="reset" type="button">Reset to original</button>
     </div>
-    <p class="hint">Everything runs in this browser tab. Nothing is uploaded, and changes are lost when you close the tab unless you download your copy. The copy carries your name and a record of how it was built.</p>
+    <p class="hint" id="savestat" role="status" aria-live="polite"></p>
+    <p class="hint">Everything runs in this browser tab. Nothing is uploaded, and changes are lost when you close the tab unless you save. Press Ctrl/⌘ + S to save. Your file carries your name, the SQL in your query box and a record of how it was built.</p>
   </aside>
 
   <main>
@@ -265,7 +269,7 @@ pre.log{margin:0;padding:10px 12px;border-top:1px solid var(--rule-soft);font:12
         <button class="b" id="savesql" type="button">Save queries (.sql)</button>
         <label class="b" for="opensql">Open queries (.sql)<input id="opensql" type="file" accept=".sql,.txt,text/plain" hidden></label>
         <button class="b" id="aischema" type="button">Copy schema for AI</button>
-        <span class="hint">Ctrl/⌘ + Enter. Select part of the text to run only that part. Your query text is kept in this browser automatically.</span>
+        <span class="hint">Ctrl/⌘ + Enter. Select part of the text to run only that part. Your query text is kept in this browser and saved in your database file when you download it.</span>
       </div>
       <div id="aiPanel" hidden></div>
       <div id="results" aria-live="polite"></div>
@@ -924,6 +928,7 @@ function refreshAll(){
   if (dState.table && dState.table !== '__new__' && !byName(dState.table)){ dState.table = null; dState.draft = null; }
   renderList(); renderDiagram(); renderDesign();
   if (!$('#p-browse').hidden || current) renderBrowse();
+  if (typeof renderSaveStatus === 'function') renderSaveStatus();
 }
 
 /* sql.js export() closes and reopens the database, which resets PRAGMAs, so turn foreign keys back on */
@@ -945,21 +950,31 @@ function loadBuiltIn(key){
   $('#dbname').textContent = dbLabel; $('#reset').textContent = 'Reset to original';
   $('#dbpick').value = key;
   resetView(); restoreQueryText(spec.starter); refreshAll();
+  forgetFile(dbKey); saveReset();             /* a new database has no file yet: Save asks where to keep it */
   recStart('new');
 }
 
 var fileBytes = null, fileName = '';
-function loadFile(bytes, name){
+/* the text shown when a file is opened and nothing has been written yet */
+/* it must match the whole text, so a student who types below it is never treated as having written nothing */
+var PLACE_RE = /^-- [^\n]+ is open\. The tables are listed on the left; the Relationships tab shows how they connect\.\n-- Write a SELECT, then click Run \(or press Ctrl\/⌘ \+ Enter\)\.(\nSELECT \*\nFROM [^\n]*;)?$/;
+function loadFile(bytes, name, fromDisk, handle){   /* fromDisk: the student just opened this file; false when they pick "Your file" again from the list */
   openDb(bytes);               /* throws, and keeps the current database, if the file is not a SQLite database */
   fileBytes = bytes; fileName = name; baseBytes = bytes; dbLabel = name; fromFile = true;
   var opt = $('#dbpick option[value="file"]');
   if (!opt){ opt = h('option', {value:'file'}); $('#dbpick').append(opt); }
   opt.textContent = 'Your file: ' + name;
   $('#dbpick').value = 'file';
-  $('#dbname').textContent = name; $('#reset').textContent = 'Undo changes since opening';
-  resetView(); restoreQueryText($('#sql').value);
+  $('#dbname').textContent = name; $('#reset').textContent = SAVE.via.file === 'file' && !fromDisk ? 'Undo changes since last save' : 'Undo changes since opening';
+  if (fromDisk) forgetFile('file');
+  if (fromDisk && handle) SAVE.handle.file = handle;   /* Save writes back to the file they opened */
+  resetView();
+  var carried = fromDisk ? storedQueries() : '';   /* opening a file: its saved queries win over what this browser remembers. Picking it again keeps the text they have been typing. */
+  if (carried.trim()){ $('#sql').value = carried; saveQueryText(); }
+  else restoreQueryText($('#sql').value);
   var cur = $('#sql').value.trim(), untouched = !cur;
   Object.keys(BUILTIN).forEach(function(k){ if (cur === BUILTIN[k].starter.trim()) untouched = true; });
+  if (PLACE_RE.test(cur)) untouched = true;
   refreshAll();
   if (untouched){
     $('#sql').value = ['-- ' + name + ' is open. The tables are listed on the left; the Relationships tab shows how they connect.',
@@ -967,7 +982,18 @@ function loadFile(bytes, name){
       schema.length ? 'SELECT *\nFROM ' + schema[0].name + ';' : ''].join('\n');
     saveQueryText();
   }
+  saveReset();
   recStart('file', name);
+}
+
+function openLoaded(bytes, name, handle){
+  try { loadFile(bytes, name, true, handle); select('rel'); }
+  catch (err) {
+    select('query');
+    $('#results').replaceChildren(h('div', {class:'err', role:'alert'},
+      h('strong', {text:'That file could not be opened. '}),
+      'It is not a SQLite database (.db). Your current database was not changed. (' + err.message + ')'));
+  }
 }
 
 function showWarn(msg){ var w = $('#pickwarn'); w.textContent = msg; w.hidden = false; }
@@ -1014,52 +1040,61 @@ function boot(){
   $('#not-ones').addEventListener('click', function(){ setNotation('ones'); });
   $('#not-crow').addEventListener('click', function(){ setNotation('crow'); });
   $('#arrange').addEventListener('click', function(){ pos = {}; design.pos = {}; renderDiagram(); persistLayout(); });
-  $('#sql').addEventListener('input', saveQueryText);
+  $('#sql').addEventListener('input', function(){ saveQueryText(); renderSaveStatus(); });
   $('#sql').addEventListener('paste', recPaste);
   ['keydown','pointerdown'].forEach(function(ev){ document.addEventListener(ev, touch, true); });
   $('#sql').addEventListener('keydown', function(e){ if ((e.ctrlKey||e.metaKey) && e.key==='Enter'){ e.preventDefault(); saveQueryText(); run(); } });
   $('#run').addEventListener('click', function(){ saveQueryText(); run(); });
+  var armedReset = false, armedOpen = false;
   $('#reset').addEventListener('click', function(){
+    if (dirty && !armedReset){           /* undoing is not itself undoable, so ask once */
+      armedReset = true; setTimeout(function(){ armedReset = false; }, 8000);
+      showWarn('This undoes every change since you last saved or opened this database. Click "' + $('#reset').textContent + '" again to undo them.');
+      return;
+    }
+    armedReset = false; hideWarn();
     recEvent('reset');
     if (fromFile) openDb(fileBytes);
     else if (baseBytes) openDb(baseBytes);
     else openDb(null);
     resetView(); refreshAll();
   });
-  $('#download').addEventListener('click', function(){
-    var name = fromFile ? fileName : BUILTIN[dbKey].file;
-    stampDb();
-    saveFile(name, new Blob([exportDb()], {type:'application/x-sqlite3'}));
-    dirty = false;
+  $('#download').addEventListener('click', downloadCopy);
+  $('#save').addEventListener('click', saveNow);
+  document.addEventListener('keydown', function(e){
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key).toLowerCase() === 's'){ e.preventDefault(); saveNow(); }
   });
+  setInterval(renderSaveStatus, 1000);
   var armed = null;
   $('#dbpick').addEventListener('change', function(e){
     var want = e.target.value;
     var here = fromFile ? 'file' : dbKey;
     if (want === here) return;
-    if (dirty && armed !== want){
+    if (unsaved() && armed !== want){
       armed = want;
       e.target.value = here;
       var label = want === 'file' ? 'your file' : BUILTIN[want].name;
-      showWarn('This database has changes you have not downloaded. Click "Download my copy" first, or choose ' + label + ' again to switch and lose them.');
+      showWarn('This database has changes you have not saved. Click "Save" first, or choose ' + label + ' again to switch and lose them.');
       return;
     }
     armed = null;
     if (want === 'file') loadFile(fileBytes, fileName); else loadBuiltIn(want);
     if (want === 'new' && !schema.length) select('design');
   });
+  /* opening another file replaces the one on screen, so ask once if there are unsaved changes; Chrome and Edge open it with a window that lets Save write back to it */
+  document.querySelector('label[for="openfile"]').addEventListener('click', function(e){
+    if (unsaved() && !armedOpen){
+      e.preventDefault(); armedOpen = true; setTimeout(function(){ armedOpen = false; }, 8000);
+      showWarn('This database has changes you have not saved. Click "Save" first, or click "Open a database file" again to open another file and lose them.');
+      return;
+    }
+    armedOpen = false; hideWarn();
+    if (HAS_FS){ e.preventDefault(); pickAndOpen(); }
+  });
   $('#openfile').addEventListener('change', function(e){
     var f = e.target.files[0]; if (!f) return;
     var rd = new FileReader();
-    rd.onload = function(){
-      try { loadFile(new Uint8Array(rd.result), f.name); select('rel'); }
-      catch (err) {
-        select('query');
-        $('#results').replaceChildren(h('div', {class:'err', role:'alert'},
-          h('strong', {text:'That file could not be opened. '}),
-          'It is not a SQLite database (.db). Your current database was not changed. (' + err.message + ')'));
-      }
-    };
+    rd.onload = function(){ openLoaded(new Uint8Array(rd.result), f.name, null); };
     rd.readAsArrayBuffer(f); e.target.value = '';
   });
   $('#savesql').addEventListener('click', function(){
@@ -1072,7 +1107,7 @@ function boot(){
     rd.readAsText(f); e.target.value = '';
   });
   $('#aischema').addEventListener('click', showAi);
-  window.addEventListener('beforeunload', function(e){ if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('beforeunload', function(e){ if (unsaved()) { e.preventDefault(); e.returnValue = ''; } });
   var start = 'new', tab = null;
   try {
     var qs = new URLSearchParams(location.search), want = qs.get('db');
@@ -1088,10 +1123,12 @@ function boot(){
 /* ======================= Record: who built this, and how =======================
    The file a student downloads carries an owner stamp and a tamper-evident build log
    (inside the hidden _sqllab_design table). Nothing is sent anywhere. The log keeps sizes,
-   times and fingerprints of what was typed or pasted, not the text itself. */
+   times and fingerprints of what was typed or pasted, not the text itself. The file also carries
+   the text of the query box (key 'queries'), so a student's queries travel with the database. */
 var REC = {owner:null, events:[], tip:'', custody:[], fileOwner:null, act:0, last:0, runHash:'', nRuns:0, src:'new'};
-var RECV = 4, REC_GENESIS = '';
+var RECV = 5, REC_GENESIS = '';
 var OWNER_KEY = 'sqllab:owner';
+var QMAX = 100000;   /* most characters of query text saved in a file */
 function nameKey(f, l){ return (String(f) + ' ' + String(l)).toLowerCase().replace(/\s+/g, ' ').trim(); }
 
 /* SHA-256 (synchronous, so the log can be chained as events happen) */
@@ -1210,6 +1247,16 @@ function stampDb(){
   put('owner', {name: o.name, id: o.id, v: RECV});
   put('custody', REC.custody);
   put('events', REC.events);
+  /* the query box travels with the file; an untouched starter or an empty box is not saved, and clears an older copy */
+  var q = String($('#sql').value || '').slice(0, QMAX), st = q.trim();
+  var untouched = !st || PLACE_RE.test(st) || Object.keys(BUILTIN).some(function(k){ return st === BUILTIN[k].starter.trim(); });
+  if (untouched) db.run('DELETE FROM ' + META + ' WHERE key = ?', ['queries']);
+  else put('queries', {text: q, t: nowS(), v: 1});
+}
+/* the query text a file carries, or '' if it has none */
+function storedQueries(){
+  var q = readMeta().queries;
+  return q && typeof q.text === 'string' ? q.text : '';
 }
 
 /* ---------- owner box, receipt, header ---------- */
@@ -1272,6 +1319,7 @@ function showReceipt(){
     ['First activity in this log', fmt(s.first)], ['Latest', fmt(s.last)],
     ['Time working', s.minutes + ' min'], ['Design steps', s.design],
     ['Different queries run', s.runs], ['Pastes into the SQL box', s.pastes + (s.pastes ? ' (largest ' + s.biggest + ' characters; ' + s.pastedTables + ' CREATE TABLE)' : '')],
+    ['SQL in the query box', 'Saved in the file'],
     ['Passed through other owners', REC.custody.length ? REC.custody.map(function(c){ return c.name; }).join(', ') : 'none']
   ].map(function(r){ return h('tr', null, h('th', {scope: 'row', text: r[0]}), h('td', {text: String(r[1])})); });
   var ov = openModal([h('h2', {text: 'What this file records'}), h('p', {text: NOTICE}),
@@ -1291,6 +1339,97 @@ function stampSqlText(text){
 function initRecord(){
   renderWho();
   if (!REC.owner && typeof selfTest !== 'function') askOwner();
+}
+
+
+/* ======================= Save: write the database back to the same file =======================
+   Chrome and Edge let a page keep a handle to a file the student chose, so Save can write over
+   that file every time, like Save in Access. Safari and Firefox cannot, so there Save downloads
+   a copy instead. Nothing is sent anywhere. */
+var HAS_FS = false;
+try { HAS_FS = !!(window.showSaveFilePicker && window.showOpenFilePicker && window.isSecureContext && window.self === window.top); } catch(e){}
+var SAVE = {handle: {}, at: {}, via: {}, qBase: '', err: '', busy: false, shown: ''};
+function hkey(){ return fromFile ? 'file' : dbKey; }
+function dbFileName(){ return fromFile ? fileName : BUILTIN[dbKey].file; }
+/* unsaved = the database changed, or the query box changed, since the last save or open */
+function unsaved(){ return !!dirty || String($('#sql').value) !== SAVE.qBase; }
+function pickerTypes(){ return [{description: 'SQLite database', accept: {'application/x-sqlite3': ['.db', '.sqlite', '.sqlite3', '.s3db']}}]; }
+function clockTime(ms){ return new Date(ms).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}); }
+/* a database was just loaded: nothing is unsaved yet */
+function saveReset(){ SAVE.qBase = String($('#sql').value); SAVE.err = ''; renderSaveStatus(); }
+function forgetFile(key){ SAVE.handle[key] = null; SAVE.at[key] = 0; SAVE.via[key] = ''; }
+
+function renderSaveStatus(){
+  var st = document.getElementById('savestat'), btn = document.getElementById('save');
+  if (!st || !btn) return;
+  var key = hkey(), fh = SAVE.handle[key], at = SAVE.at[key], via = SAVE.via[key], un = unsaved(), txt, cls = '';
+  if (SAVE.err){ txt = SAVE.err; cls = 'bad'; }
+  else if (!HAS_FS){
+    txt = (un ? 'Unsaved changes. ' : (at ? 'Copy downloaded at ' + clockTime(at) + '. ' : '')) +
+          'This browser downloads a new copy each time you save. Chrome or Edge can save over the same file.';
+    if (un) cls = 'un';
+  } else if (fh){
+    if (un){ txt = 'Unsaved changes.' + (via === 'file' ? ' Last saved ' + clockTime(at) + '.' : ''); cls = 'un'; }
+    else txt = via === 'file' ? 'Saved to ' + fh.name + ' at ' + clockTime(at) + '.' : 'Opened ' + fh.name + '. Save writes your changes back to this file.';
+  } else if (un){ txt = 'Not saved yet. Click Save and choose where to keep your file.'; cls = 'un'; }
+  else txt = at ? 'Copy downloaded at ' + clockTime(at) + '. Click Save to keep working in one file.' : 'Not saved yet.';
+  var sig = cls + '|' + txt;
+  if (sig !== SAVE.shown){ SAVE.shown = sig; st.className = 'hint savestat' + (cls ? ' ' + cls : ''); st.textContent = txt; }
+  btn.classList.toggle('primary', un);
+}
+
+/* a copy goes to the Downloads folder; with no file chosen yet it also counts as saved */
+function downloadCopy(){
+  var key = hkey();
+  stampDb();
+  saveFile(dbFileName(), new Blob([exportDb()], {type: 'application/x-sqlite3'}));
+  if (!SAVE.handle[key]){ dirty = false; SAVE.qBase = String($('#sql').value); SAVE.at[key] = Date.now(); SAVE.via[key] = 'copy'; }
+  renderSaveStatus();
+}
+function afterSave(key, name, bytes){
+  dirty = false; SAVE.qBase = String($('#sql').value); SAVE.at[key] = Date.now(); SAVE.via[key] = 'file';
+  baseBytes = bytes;                       /* Undo goes back to this save, and picking the file again shows it */
+  if (fromFile){
+    fileBytes = bytes;
+    if (name !== fileName){ fileName = name; dbLabel = name; $('#dbname').textContent = name; var o = $('#dbpick option[value="file"]'); if (o) o.textContent = 'Your file: ' + name; }
+  }
+  $('#reset').textContent = 'Undo changes since last save';
+}
+async function saveNow(){
+  if (SAVE.busy) return;
+  SAVE.busy = true; SAVE.err = '';
+  var key = hkey();
+  try {
+    if (!HAS_FS){ downloadCopy(); return; }
+    var fh = SAVE.handle[key];
+    if (fh){
+      var perm = fh.queryPermission ? await fh.queryPermission({mode: 'readwrite'}) : 'granted';
+      if (perm !== 'granted' && fh.requestPermission) perm = await fh.requestPermission({mode: 'readwrite'});
+      if (perm !== 'granted'){ SAVE.err = 'The browser did not let SQL Lab change ' + fh.name + '. Click Save and choose Allow, or use Download my copy.'; return; }
+    } else {
+      fh = await window.showSaveFilePicker({suggestedName: dbFileName(), types: pickerTypes()});
+    }
+    stampDb();
+    var bytes = exportDb();
+    var w = await fh.createWritable();
+    await w.write(bytes); await w.close();
+    SAVE.handle[key] = fh; afterSave(key, fh.name, bytes);
+  } catch (e){
+    if (e && e.name === 'AbortError'){ /* the file window was closed: nothing to report */ }
+    else if (e && e.name === 'SecurityError' && !SAVE.handle[key]){ HAS_FS = false; downloadCopy(); }   /* e.g. the page sits inside a frame */
+    else SAVE.err = 'Could not save' + (e && e.message ? ' (' + e.message + ')' : '') + '. Your work is still here. Click Save again, or use Download my copy.';
+  } finally { SAVE.busy = false; renderSaveStatus(); }
+}
+/* Chrome and Edge: pick the file with a window that gives back a handle, so Save can write to it later */
+async function pickAndOpen(){
+  try {
+    var hs = await window.showOpenFilePicker({types: pickerTypes(), multiple: false});
+    var fh = hs[0], f = await fh.getFile();
+    openLoaded(new Uint8Array(await f.arrayBuffer()), f.name, fh);
+  } catch (e){
+    if (e && e.name === 'AbortError') return;
+    SAVE.err = 'Could not open that file' + (e && e.message ? ' (' + e.message + ')' : '') + '.'; renderSaveStatus();
+  }
 }
 
 
