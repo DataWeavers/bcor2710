@@ -1386,13 +1386,24 @@ function downloadCopy(){
   if (!SAVE.handle[key]){ dirty = false; SAVE.qBase = String($('#sql').value); SAVE.at[key] = Date.now(); SAVE.via[key] = 'copy'; }
   renderSaveStatus();
 }
-function afterSave(key, name, bytes){
-  dirty = false; SAVE.qBase = String($('#sql').value); SAVE.at[key] = Date.now(); SAVE.via[key] = 'file';
+/* the file window gave back a handle: the database now lives in that file, so the page shows its name,
+   as Access does when a new database is first saved; "New database" stays in the list for starting another */
+function afterSave(key, fh, bytes){
+  var name = fh.name;
+  dirty = false; SAVE.qBase = String($('#sql').value);
   baseBytes = bytes;                       /* Undo goes back to this save, and picking the file again shows it */
-  if (fromFile){
-    fileBytes = bytes;
-    if (name !== fileName){ fileName = name; dbLabel = name; $('#dbname').textContent = name; var o = $('#dbpick option[value="file"]'); if (o) o.textContent = 'Your file: ' + name; }
+  if (!fromFile){
+    forgetFile(key);
+    fromFile = true; dbLabel = name;
+    try { localStorage.removeItem('sqllab:query:new'); } catch(e){}   /* the next new database starts with the starter text, not this one's queries */
+    saveQueryText();                       /* the query box now belongs to the file */
   }
+  fileBytes = bytes; fileName = name; dbLabel = name;
+  SAVE.handle.file = fh; SAVE.at.file = Date.now(); SAVE.via.file = 'file';
+  var o = $('#dbpick option[value="file"]');
+  if (!o){ o = h('option', {value: 'file'}); $('#dbpick').append(o); }
+  o.textContent = 'Your file: ' + name; $('#dbpick').value = 'file';
+  $('#dbname').textContent = name;
   $('#reset').textContent = 'Undo changes since last save';
 }
 async function saveNow(){
@@ -1413,7 +1424,7 @@ async function saveNow(){
     var bytes = exportDb();
     var w = await fh.createWritable();
     await w.write(bytes); await w.close();
-    SAVE.handle[key] = fh; afterSave(key, fh.name, bytes);
+    afterSave(key, fh, bytes);
   } catch (e){
     if (e && e.name === 'AbortError'){ /* the file window was closed: nothing to report */ }
     else if (e && e.name === 'SecurityError' && !SAVE.handle[key]){ HAS_FS = false; downloadCopy(); }   /* e.g. the page sits inside a frame */
