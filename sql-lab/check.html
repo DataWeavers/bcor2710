@@ -226,7 +226,6 @@ pre.log{margin:0;padding:10px 12px;border-top:1px solid var(--rule-soft);font:12
       <button class="b" id="save" type="button" title="Save to the same file (Ctrl/⌘ + S)">Save</button>
       <label class="b" for="openfile">Open a database file<input id="openfile" type="file" accept=".db,.sqlite,.sqlite3,.s3db" hidden></label>
       <button class="b" id="download" type="button">Download my copy</button>
-      <button class="b" id="reset" type="button">Reset to original</button>
     </div>
     <p class="hint" id="savestat" role="status" aria-live="polite"></p>
     <p class="hint">Everything runs in this browser tab. Nothing is uploaded, and changes are lost when you close the tab unless you save. Press Ctrl/⌘ + S to save. Your file carries your name, the SQL in your query box and a record of how it was built.</p>
@@ -266,10 +265,8 @@ pre.log{margin:0;padding:10px 12px;border-top:1px solid var(--rule-soft);font:12
       <textarea id="sql" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
       <div class="runbar">
         <button class="b primary" id="run" type="button">Run</button>
-        <button class="b" id="savesql" type="button">Save queries (.sql)</button>
-        <label class="b" for="opensql">Open queries (.sql)<input id="opensql" type="file" accept=".sql,.txt,text/plain" hidden></label>
         <button class="b" id="aischema" type="button">Copy schema for AI</button>
-        <span class="hint">Ctrl/⌘ + Enter. Select part of the text to run only that part. Your query text is kept in this browser and saved in your database file when you download it.</span>
+        <span class="hint">Ctrl/⌘ + Enter. Select part of the text to run only that part. Your query text is kept in this browser and saved inside your database file when you press Save.</span>
       </div>
       <div id="aiPanel" hidden></div>
       <div id="results" aria-live="polite"></div>
@@ -964,7 +961,7 @@ function loadBuiltIn(key){
   if (spec.sql){ db.exec(spec.sql); baseBytes = exportDb(); openDb(baseBytes); }
   else baseBytes = null;
   dbKey = key; dbLabel = spec.name; fromFile = false;
-  $('#dbname').textContent = dbLabel; $('#reset').textContent = 'Reset to original';
+  $('#dbname').textContent = dbLabel;
   $('#dbpick').value = key;
   resetView(); restoreQueryText(spec.starter); refreshAll();
   forgetFile(dbKey); saveReset();             /* a new database has no file yet: Save asks where to keep it */
@@ -982,7 +979,7 @@ function loadFile(bytes, name, fromDisk, handle){   /* fromDisk: the student jus
   if (!opt){ opt = h('option', {value:'file'}); $('#dbpick').append(opt); }
   opt.textContent = 'Your file: ' + name;
   $('#dbpick').value = 'file';
-  $('#dbname').textContent = name; $('#reset').textContent = SAVE.via.file === 'file' && !fromDisk ? 'Undo changes since last save' : 'Undo changes since opening';
+  $('#dbname').textContent = name;
   if (fromDisk) forgetFile('file');
   if (fromDisk && handle) SAVE.handle.file = handle;   /* Save writes back to the file they opened */
   resetView();
@@ -1062,20 +1059,7 @@ function boot(){
   ['keydown','pointerdown'].forEach(function(ev){ document.addEventListener(ev, touch, true); });
   $('#sql').addEventListener('keydown', function(e){ if ((e.ctrlKey||e.metaKey) && e.key==='Enter'){ e.preventDefault(); saveQueryText(); run(); } });
   $('#run').addEventListener('click', function(){ saveQueryText(); run(); });
-  var armedReset = false, armedOpen = false;
-  $('#reset').addEventListener('click', function(){
-    if (dirty && !armedReset){           /* undoing is not itself undoable, so ask once */
-      armedReset = true; setTimeout(function(){ armedReset = false; }, 8000);
-      showWarn('This undoes every change since you last saved or opened this database. Click "' + $('#reset').textContent + '" again to undo them.');
-      return;
-    }
-    armedReset = false; hideWarn();
-    recEvent('reset');
-    if (fromFile) openDb(fileBytes);
-    else if (baseBytes) openDb(baseBytes);
-    else openDb(null);
-    resetView(); refreshAll();
-  });
+  var armedOpen = false;
   $('#download').addEventListener('click', downloadCopy);
   $('#save').addEventListener('click', saveNow);
   document.addEventListener('keydown', function(e){
@@ -1113,15 +1097,6 @@ function boot(){
     var rd = new FileReader();
     rd.onload = function(){ openLoaded(new Uint8Array(rd.result), f.name, null); };
     rd.readAsArrayBuffer(f); e.target.value = '';
-  });
-  $('#savesql').addEventListener('click', function(){
-    saveFile('my-queries.sql', new Blob([stampSqlText($('#sql').value)], {type:'text/plain'}));
-  });
-  $('#opensql').addEventListener('change', function(e){
-    var f = e.target.files[0]; if (!f) return;
-    var rd = new FileReader();
-    rd.onload = function(){ $('#sql').value = String(rd.result); saveQueryText(); select('query'); };
-    rd.readAsText(f); e.target.value = '';
   });
   $('#aischema').addEventListener('click', showAi);
   window.addEventListener('beforeunload', function(e){ if (unsaved()) { e.preventDefault(); e.returnValue = ''; } });
@@ -1343,16 +1318,6 @@ function showReceipt(){
     h('table', {class: 'data rcpt'}, h('tbody', null, rowsEl)),
     h('div', {class: 'row'}, h('button', {class: 'b', type: 'button', onclick: function(){ ov.remove(); }}, 'Close'))]);
 }
-/* saved .sql files carry a stamp line; stamps from other owners are kept, so a copied file shows where it came from */
-var STAMP_RE = /^-- sqllab-stamp: .*$/;
-function stampSqlText(text){
-  var lines = String(text).split('\n'), keep = [], i = 0, o = REC.owner;
-  while (i < lines.length && (STAMP_RE.test(lines[i]) || lines[i].trim() === '')){ if (STAMP_RE.test(lines[i])) keep.push(lines[i]); i++; }
-  var body = lines.slice(i).join('\n');
-  var mine = o ? '-- sqllab-stamp: ' + o.name + ' | ' + new Date().toISOString().slice(0, 10) + ' | ' + fp(body) : '-- sqllab-stamp: (not stamped)';
-  var others = keep.filter(function(l){ return !o || l.indexOf('-- sqllab-stamp: ' + o.name + ' |') !== 0; });
-  return [mine].concat(others).join('\n') + '\n\n' + body;
-}
 function initRecord(){
   renderWho();
   if (!REC.owner && typeof selfTest !== 'function') askOwner();
@@ -1408,7 +1373,7 @@ function downloadCopy(){
 function afterSave(key, fh, bytes){
   var name = fh.name;
   dirty = false; SAVE.qBase = String($('#sql').value);
-  baseBytes = bytes;                       /* Undo goes back to this save, and picking the file again shows it */
+  baseBytes = bytes;                       /* picking the file again in the list shows this save */
   if (!fromFile){
     forgetFile(key);
     fromFile = true; dbLabel = name;
@@ -1421,7 +1386,6 @@ function afterSave(key, fh, bytes){
   if (!o){ o = h('option', {value: 'file'}); $('#dbpick').append(o); }
   o.textContent = 'Your file: ' + name; $('#dbpick').value = 'file';
   $('#dbname').textContent = name;
-  $('#reset').textContent = 'Undo changes since last save';
 }
 async function saveNow(){
   if (SAVE.busy) return;
@@ -2182,14 +2146,8 @@ function selfTest(){
     var u = URL.createObjectURL(new Blob([saved], {type:'application/x-sqlite3'})); URL.revokeObjectURL(u);
     return [/^blob:/.test(u) && 'download' in document.createElement('a'), u.slice(0, 20) + '…'];
   });
-  tryRec('Reset to original asks once when there are unsaved changes', function(){
-    $('#reset').click();
-    var kept = one('SELECT COUNT(*) FROM Customers'), warned = !$('#pickwarn').hidden;
-    $('#reset').click();
-    var n = one('SELECT COUNT(*) FROM Customers');
-    return [warned && kept === 25 && n === 24, 'first click kept ' + kept + ' customers, warning ' + warned + '; second click gives ' + n];
-  });
   tryRec('Typing in the query box counts as unsaved until saved', function(){
+    openDb(baseBytes); resetView(); refreshAll();   /* back to the course database, as it was before the checks above changed it */
     saveReset(); var a = bu(); $('#sql').value += '\n-- typed'; var b = bu(); saveReset(); var c = bu();
     return [!a && b && !c, 'clean ' + !a + ', after typing ' + b + ', after save ' + !c];
   });
