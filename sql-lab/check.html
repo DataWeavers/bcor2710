@@ -182,6 +182,8 @@ button.danger:hover{background:var(--err-soft)}
 .rellist li{padding:9px 12px;font-size:14px}
 .rellist li+li{border-top:1px solid var(--rule-soft)}
 .rellist li.mnitem{background:repeating-linear-gradient(135deg,transparent 0 10px,var(--sunk) 10px 11px)}
+.edithead{font-weight:600;margin:0 0 10px}
+.rellist .acts{white-space:nowrap}
 .rellist .how{display:flex;justify-content:space-between;align-items:center;gap:10px;font:12px var(--mono);color:var(--ink-faint);margin-top:3px}
 .msg{margin:10px 0 0;font-size:14px}
 .msg:empty{display:none}
@@ -214,10 +216,7 @@ pre.log{margin:0;padding:10px 12px;border-top:1px solid var(--rule-soft);font:12
 
   <aside>
     <label class="dbpick"><span class="label" style="display:block">Database</span>
-      <select id="dbpick">
-        <!--BLUFF--><option value="bluff">Bluff Trail Outfitters</option><!--/BLUFF-->
-        <option value="new">New database</option>
-      </select>
+      <select id="dbpick"></select>
     </label>
     <p class="warn" id="pickwarn" role="status" hidden></p>
     <h2>Tables</h2>
@@ -468,6 +467,14 @@ else if (typeof exports === 'object'){
 'use strict';
 
 /* ---------- built-in databases ---------- */
+/* the query box starts with one comment and nothing else; older versions put a longer text and a sample query there */
+var HINT = '-- Write a query here, then click Run (or press Ctrl/⌘ + Enter).';
+var HINT_NEW = '-- Write SQL here and click Run (Ctrl/⌘ + Enter), or build tables in the Design tab.';
+var OLD_STARTERS = [
+  ['-- Bluff Trail Outfitters: the outdoor gear company you ran in Odoo.', '-- Click Run (or press Ctrl/⌘ + Enter) to see one sales order.', 'SELECT *', 'FROM SalesOrders', 'WHERE OrderID = 1060;'].join('\n'),
+  ['-- A new, empty database. Build tables in the Design tab (no SQL needed),', '-- or write CREATE TABLE here and Run.', '-- Parent tables first: a table with a foreign key needs its parent to exist.',
+   'CREATE TABLE Owners (', '  OwnerID   INTEGER PRIMARY KEY,', '  OwnerName TEXT NOT NULL', ');'].join('\n')
+];
 var BUILTIN = {
   /*BLUFF*/bluff: {
     name: 'Bluff Trail Outfitters',
@@ -479,27 +486,13 @@ var BUILTIN = {
       Customers:[14,20], Salespeople:[14,276], SalesOrders:[314,110], OrderLines:[594,110], Products:[874,90],
       Invoices:[594,330], Payments:[874,350]
     },
-    starter: [
-      '-- Bluff Trail Outfitters: the outdoor gear company you ran in Odoo.',
-      '-- Click Run (or press Ctrl/⌘ + Enter) to see one sales order.',
-      'SELECT *',
-      'FROM SalesOrders',
-      'WHERE OrderID = 1060;'
-    ].join('\n')
+    starter: HINT
   },/*/BLUFF*/
   'new': {
     name: 'New database',
     file: 'my-database.db',
     sql: '',
-    starter: [
-      '-- A new, empty database. Build tables in the Design tab (no SQL needed),',
-      '-- or write CREATE TABLE here and Run.',
-      '-- Parent tables first: a table with a foreign key needs its parent to exist.',
-      'CREATE TABLE Owners (',
-      '  OwnerID   INTEGER PRIMARY KEY,',
-      '  OwnerName TEXT NOT NULL',
-      ');'
-    ].join('\n')
+    starter: HINT_NEW
   }
 };
 var dbKey = 'new';
@@ -524,12 +517,13 @@ function qi(s){ return '"' + String(s).replace(/"/g,'""') + '"'; }
 
 /* ---------- state ---------- */
 var SQL, db, baseBytes, dbLabel = '', dirty = false, fromFile = false;
-function qkey(){ return 'sqllab:query:' + (fromFile ? 'file' : dbKey); }
-function saveQueryText(){ try { localStorage.setItem(qkey(), $('#sql').value); } catch(e){} }
-function loadQueryText(){ try { return localStorage.getItem(qkey()); } catch(e){ return null; } }
+/* this browser remembers the query box of the New database (and the course database); a file keeps its queries inside the .db */
+function qkey(){ return fromFile ? null : 'sqllab:query:' + dbKey; }
+function saveQueryText(){ var k = qkey(); if (!k) return; try { localStorage.setItem(k, $('#sql').value); } catch(e){} }
+function loadQueryText(){ var k = qkey(); if (!k) return null; try { return localStorage.getItem(k); } catch(e){ return null; } }
 function restoreQueryText(fallback){
   var saved = loadQueryText();
-  $('#sql').value = (saved && saved.trim()) ? saved : fallback;
+  $('#sql').value = (saved && saved.trim() && !isStarter(saved)) ? saved : fallback;   /* a long starter text an older version left in this browser is not kept */
 }
 /* numbers: hide floating-point noise (0.1 + 0.2) without rounding real decimals away */
 function fmtNum(v){ return Number.isInteger(v) ? String(v) : String(+v.toPrecision(12)); }
@@ -954,59 +948,138 @@ function resetView(){
   loadDesign();
 }
 
-function loadBuiltIn(key){
+/* ---------- several databases at once ----------
+   Every database that is open keeps its own tables, unsaved changes, query text, results and Save file.
+   The page works on one of them at a time (the variables above); switching puts the one on screen back in its
+   slot and brings the other one out, so nothing is closed or lost. */
+var slots = [], curSlot = null, fileSeq = 0;
+function slotById(id){ return slots.filter(function(s){ return s.id === id; })[0]; }
+function freshRec(){ return {owner: getOwner(), events: [], tip: REC_GENESIS, custody: [], fileOwner: null, act: 0, last: 0, runHash: '', nRuns: 0, src: 'new'}; }
+function stashCur(){
+  var s = curSlot; if (!s) return;
+  s.db = db; s.baseBytes = baseBytes; s.dbLabel = dbLabel; s.dirty = dirty; s.fromFile = fromFile; s.dbKey = dbKey;
+  s.fileBytes = fileBytes; s.fileName = fileName;
+  s.pos = pos; s.current = current; s.sqlLog = sqlLog; s.dState = dState; s.design = design; s.rec = REC;
+  s.qBase = SAVE.qBase; s.q = String($('#sql').value); s.results = Array.prototype.slice.call($('#results').childNodes);
+}
+function takeSlot(s){
+  curSlot = s; db = s.db; baseBytes = s.baseBytes; dbLabel = s.dbLabel; dirty = s.dirty; fromFile = s.fromFile; dbKey = s.dbKey;
+  fileBytes = s.fileBytes; fileName = s.fileName;
+  pos = s.pos; current = s.current; sqlLog = s.sqlLog; dState = s.dState; design = s.design; REC = s.rec;
+  REC.owner = getOwner() || REC.owner;       /* the name may have been changed while another database was on screen */
+  SAVE.qBase = s.qBase; SAVE.err = '';
+  $('#sql').value = s.q;
+  var rs = $('#results'); rs.replaceChildren.apply(rs, s.results || []);
+  hideAi(); hideWarn();
+  $('#dbname').textContent = dbLabel;
+}
+/* start another database: the one on screen is put away, not closed */
+function beginSlot(id){
+  stashCur();
+  var s = {id: id}; slots.push(s); curSlot = s;
+  db = null; baseBytes = null; dbLabel = ''; dirty = false; fromFile = false; dbKey = id; fileBytes = null; fileName = '';
+  pos = {}; current = null; sqlLog = []; dState = {table:null, draft:null, relForm:null, arm:null, msg:null}; design = {pos:{}, rels:{}, mn:[]}; REC = freshRec();
+  SAVE.qBase = ''; SAVE.err = '';
+  $('#results').replaceChildren(); hideAi(); hideWarn();
+  return s;
+}
+/* close a database for good (only to replace it with a fresh copy of itself, or to drop an empty New database) */
+function dropSlot(s){
+  var i = slots.indexOf(s); if (i >= 0) slots.splice(i, 1);
+  if (s === curSlot){ try { if (db) db.close(); } catch(e){} db = null; curSlot = null; }
+  else { try { if (s.db) s.db.close(); } catch(e){} }
+  forgetFile(s.id);
+}
+function switchTo(s){
+  if (!s || s === curSlot) return;
+  stashCur(); takeSlot(s);
+  renderPick(); refreshAll(); renderWho();
+}
+function slotName(s){
+  var l = s === curSlot ? dbLabel : s.dbLabel;
+  return (s.id === 'new' || BUILTIN[s.id]) ? l : 'Your file: ' + l;
+}
+function slotUnsaved(s){ return s === curSlot ? unsaved() : (!!s.dirty || String(s.q) !== String(s.qBase)); }
+/* the Database list: the built-in choices, then every file that is open; a choice that is not open yet starts a new one */
+function renderPick(){
+  var sel = $('#dbpick'); if (!sel) return;
+  var want = [];
+  Object.keys(BUILTIN).forEach(function(k){ var s = slotById(k); want.push({v: k, s: s, t: s ? slotName(s) : BUILTIN[k].name}); });
+  slots.forEach(function(s){ if (!BUILTIN[s.id]) want.push({v: s.id, s: s, t: slotName(s)}); });
+  want.forEach(function(w){ if (w.s && slotUnsaved(w.s)) w.t += ' (unsaved)'; });
+  var sig = want.map(function(w){ return w.v + '=' + w.t; }).join('|') + '|' + (curSlot ? curSlot.id : '');
+  if (sig === renderPick.sig) return;
+  renderPick.sig = sig;
+  sel.replaceChildren.apply(sel, want.map(function(w){ return h('option', {value: w.v, text: w.t}); }));
+  if (curSlot) sel.value = curSlot.id;
+}
+function isStarter(txt){
+  var s = String(txt || '').trim();
+  return !s || s === HINT || s === HINT_NEW || OLD_STARTERS.indexOf(s) >= 0 || PLACE_RE.test(s);
+}
+
+function loadBuiltIn(key){      /* a fresh copy: used at start-up and when a built-in choice is picked that is not open yet */
   if (!BUILTIN[key]) key = 'new';
-  var spec = BUILTIN[key];
+  var spec = BUILTIN[key], old = slotById(key);
+  if (old) dropSlot(old);
+  beginSlot(key);
   openDb(null);
   if (spec.sql){ db.exec(spec.sql); baseBytes = exportDb(); openDb(baseBytes); }
   else baseBytes = null;
   dbKey = key; dbLabel = spec.name; fromFile = false;
   $('#dbname').textContent = dbLabel;
-  $('#dbpick').value = key;
   resetView(); restoreQueryText(spec.starter); refreshAll();
-  forgetFile(dbKey); saveReset();             /* a new database has no file yet: Save asks where to keep it */
+  forgetFile(key); saveReset();             /* a new database has no file yet: Save asks where to keep it */
   recStart('new');
+  renderPick();
 }
 
 var fileBytes = null, fileName = '';
-/* the text shown when a file is opened and nothing has been written yet */
-/* it must match the whole text, so a student who types below it is never treated as having written nothing */
+/* an older version put a longer text in the query box when a file was opened; it must match the whole text, so a student who types below it is never treated as having written nothing */
 var PLACE_RE = /^-- [^\n]+ is open\. The tables are listed on the left; the Relationships tab shows how they connect\.\n-- Write a SELECT, then click Run \(or press Ctrl\/⌘ \+ Enter\)\.(\nSELECT \*\nFROM [^\n]*;)?$/;
-function loadFile(bytes, name, fromDisk, handle){   /* fromDisk: the student just opened this file; false when they pick "Your file" again from the list */
-  openDb(bytes);               /* throws, and keeps the current database, if the file is not a SQLite database */
-  fileBytes = bytes; fileName = name; baseBytes = bytes; dbLabel = name; fromFile = true;
-  var opt = $('#dbpick option[value="file"]');
-  if (!opt){ opt = h('option', {value:'file'}); $('#dbpick').append(opt); }
-  opt.textContent = 'Your file: ' + name;
-  $('#dbpick').value = 'file';
-  $('#dbname').textContent = name;
-  if (fromDisk) forgetFile('file');
-  if (fromDisk && handle) SAVE.handle.file = handle;   /* Save writes back to the file they opened */
-  resetView();
-  var carried = fromDisk ? storedQueries() : '';   /* opening a file: its saved queries win over what this browser remembers. Picking it again keeps the text they have been typing. */
-  if (carried.trim()){ $('#sql').value = carried; saveQueryText(); }
-  else restoreQueryText($('#sql').value);
-  var cur = $('#sql').value.trim(), untouched = !cur;
-  Object.keys(BUILTIN).forEach(function(k){ if (cur === BUILTIN[k].starter.trim()) untouched = true; });
-  if (PLACE_RE.test(cur)) untouched = true;
-  refreshAll();
-  if (untouched){
-    $('#sql').value = ['-- ' + name + ' is open. The tables are listed on the left; the Relationships tab shows how they connect.',
-      '-- Write a SELECT, then click Run (or press Ctrl/⌘ + Enter).',
-      schema.length ? 'SELECT *\nFROM ' + schema[0].name + ';' : ''].join('\n');
-    saveQueryText();
+/* is this a database file? (throws, and changes nothing, if it is not) */
+function checkDb(bytes){
+  var t = new SQL.Database(bytes);
+  try { t.exec('SELECT name FROM sqlite_master LIMIT 1'); } finally { t.close(); }
+}
+var armedDup = '';
+/* open a file as one more database; the ones already open stay open. Returns false when it only warned. */
+function loadFile(bytes, name, fromDisk, handle){
+  checkDb(bytes);
+  var dup = slots.filter(function(s){ return !BUILTIN[s.id] && (s === curSlot ? fileName : s.fileName) === name; })[0];
+  if (dup){
+    if (slotUnsaved(dup) && armedDup !== name){
+      armedDup = name; setTimeout(function(){ armedDup = ''; }, 8000);
+      showWarn(name + ' is already open and has changes you have not saved. Open it again to reload it from disk and lose those changes, or choose it in the Database list and click Save.');
+      return false;
+    }
+    armedDup = ''; dropSlot(dup);
   }
+  /* an empty New database nobody touched is not worth keeping next to the file */
+  if (curSlot && curSlot.id === 'new' && !dirty && !schema.length && isStarter($('#sql').value)) dropSlot(curSlot);
+  var s = beginSlot('f' + (++fileSeq));
+  openDb(bytes);
+  fileBytes = bytes; fileName = name; baseBytes = bytes; dbLabel = name; fromFile = true; dbKey = 'file';
+  forgetFile(s.id);
+  if (handle) SAVE.handle[s.id] = handle;      /* Save writes back to the file they opened */
+  $('#dbname').textContent = name;
+  resetView();
+  var carried = storedQueries();               /* the queries saved inside the file */
+  $('#sql').value = (carried.trim() && !isStarter(carried)) ? carried : HINT;
+  refreshAll();
   saveReset();
   recStart('file', name);
+  renderPick();
+  return true;
 }
 
 function openLoaded(bytes, name, handle){
-  try { loadFile(bytes, name, true, handle); select('rel'); }
+  try { if (loadFile(bytes, name, true, handle) !== false) select('rel'); }
   catch (err) {
     select('query');
     $('#results').replaceChildren(h('div', {class:'err', role:'alert'},
       h('strong', {text:'That file could not be opened. '}),
-      'It is not a SQLite database (.db). Your current database was not changed. (' + err.message + ')'));
+      'It is not a SQLite database (.db). The database you had open was not changed. (' + err.message + ')'));
   }
 }
 
@@ -1059,37 +1132,22 @@ function boot(){
   ['keydown','pointerdown'].forEach(function(ev){ document.addEventListener(ev, touch, true); });
   $('#sql').addEventListener('keydown', function(e){ if ((e.ctrlKey||e.metaKey) && e.key==='Enter'){ e.preventDefault(); saveQueryText(); run(); } });
   $('#run').addEventListener('click', function(){ saveQueryText(); run(); });
-  var armedOpen = false;
   $('#download').addEventListener('click', downloadCopy);
   $('#save').addEventListener('click', saveNow);
   document.addEventListener('keydown', function(e){
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key).toLowerCase() === 's'){ e.preventDefault(); saveNow(); }
   });
   setInterval(renderSaveStatus, 1000);
-  var armed = null;
   $('#dbpick').addEventListener('change', function(e){
-    var want = e.target.value;
-    var here = fromFile ? 'file' : dbKey;
-    if (want === here) return;
-    if (unsaved() && armed !== want){
-      armed = want;
-      e.target.value = here;
-      var label = want === 'file' ? 'your file' : BUILTIN[want].name;
-      showWarn('This database has changes you have not saved. Click "Save" first, or choose ' + label + ' again to switch and lose them.');
-      return;
-    }
-    armed = null;
-    if (want === 'file') loadFile(fileBytes, fileName); else loadBuiltIn(want);
+    var want = e.target.value, s = slotById(want);
+    hideWarn();
+    if (s) switchTo(s); else loadBuiltIn(want);      /* an open database comes back as it was left; a built-in choice that is not open starts a new one */
     if (want === 'new' && !schema.length) select('design');
+    renderPick();
   });
-  /* opening another file replaces the one on screen, so ask once if there are unsaved changes; Chrome and Edge open it with a window that lets Save write back to it */
+  /* opening another file keeps the ones already open; Chrome and Edge open it with a window that lets Save write back to it */
   document.querySelector('label[for="openfile"]').addEventListener('click', function(e){
-    if (unsaved() && !armedOpen){
-      e.preventDefault(); armedOpen = true; setTimeout(function(){ armedOpen = false; }, 8000);
-      showWarn('This database has changes you have not saved. Click "Save" first, or click "Open a database file" again to open another file and lose them.');
-      return;
-    }
-    armedOpen = false; hideWarn();
+    hideWarn();
     if (HAS_FS){ e.preventDefault(); pickAndOpen(); }
   });
   $('#openfile').addEventListener('change', function(e){
@@ -1099,7 +1157,7 @@ function boot(){
     rd.readAsArrayBuffer(f); e.target.value = '';
   });
   $('#aischema').addEventListener('click', showAi);
-  window.addEventListener('beforeunload', function(e){ if (unsaved()) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('beforeunload', function(e){ if (slots.some(slotUnsaved)) { e.preventDefault(); e.returnValue = ''; } });
   var start = 'new', tab = null;
   try {
     var qs = new URLSearchParams(location.search), want = qs.get('db');
@@ -1241,7 +1299,7 @@ function stampDb(){
   put('events', REC.events);
   /* the query box travels with the file; an untouched starter or an empty box is not saved, and clears an older copy */
   var q = String($('#sql').value || '').slice(0, QMAX), st = q.trim();
-  var untouched = !st || PLACE_RE.test(st) || Object.keys(BUILTIN).some(function(k){ return st === BUILTIN[k].starter.trim(); });
+  var untouched = isStarter(st);
   if (untouched) db.run('DELETE FROM ' + META + ' WHERE key = ?', ['queries']);
   else put('queries', {text: q, t: nowS(), v: 1});
 }
@@ -1331,7 +1389,7 @@ function initRecord(){
 var HAS_FS = false;
 try { HAS_FS = !!(window.showSaveFilePicker && window.showOpenFilePicker && window.isSecureContext && window.self === window.top); } catch(e){}
 var SAVE = {handle: {}, at: {}, via: {}, qBase: '', err: '', busy: false, shown: ''};
-function hkey(){ return fromFile ? 'file' : dbKey; }
+function hkey(){ return curSlot ? curSlot.id : dbKey; }   /* each open database has its own file handle */
 function dbFileName(){ return fromFile ? fileName : BUILTIN[dbKey].file; }
 /* unsaved = the database changed, or the query box changed, since the last save or open */
 function unsaved(){ return !!dirty || String($('#sql').value) !== SAVE.qBase; }
@@ -1358,6 +1416,7 @@ function renderSaveStatus(){
   var sig = cls + '|' + txt;
   if (sig !== SAVE.shown){ SAVE.shown = sig; st.className = 'hint savestat' + (cls ? ' ' + cls : ''); st.textContent = txt; }
   btn.classList.toggle('primary', un);
+  if (typeof renderPick === 'function') renderPick();
 }
 
 /* a copy goes to the Downloads folder; with no file chosen yet it also counts as saved */
@@ -1373,19 +1432,19 @@ function downloadCopy(){
 function afterSave(key, fh, bytes){
   var name = fh.name;
   dirty = false; SAVE.qBase = String($('#sql').value);
-  baseBytes = bytes;                       /* picking the file again in the list shows this save */
+  baseBytes = bytes;
   if (!fromFile){
-    forgetFile(key);
-    fromFile = true; dbLabel = name;
-    try { localStorage.removeItem('sqllab:query:new'); } catch(e){}   /* the next new database starts with the starter text, not this one's queries */
-    saveQueryText();                       /* the query box now belongs to the file */
+    /* the unsaved database now lives in a file: it becomes "Your file: NAME" and the choice of a new database is back in the list */
+    var was = curSlot.id;
+    forgetFile(was);
+    fromFile = true; dbKey = 'file'; curSlot.id = 'f' + (++fileSeq);
+    try { if (was === 'new') localStorage.removeItem('sqllab:query:new'); } catch(e){}   /* the next new database starts with the starter text, not this one's queries */
   }
   fileBytes = bytes; fileName = name; dbLabel = name;
-  SAVE.handle.file = fh; SAVE.at.file = Date.now(); SAVE.via.file = 'file';
-  var o = $('#dbpick option[value="file"]');
-  if (!o){ o = h('option', {value: 'file'}); $('#dbpick').append(o); }
-  o.textContent = 'Your file: ' + name; $('#dbpick').value = 'file';
+  var id = curSlot.id;
+  SAVE.handle[id] = fh; SAVE.at[id] = Date.now(); SAVE.via[id] = 'file';
   $('#dbname').textContent = name;
+  renderPick();
 }
 async function saveNow(){
   if (SAVE.busy) return;
@@ -1737,6 +1796,30 @@ function deleteRelationship(tname, cname){
   if (metaExists()) saveDesign();
 }
 
+/* change a relationship that already exists. A change to its name or its minimum only touches the diagram; anything else
+   (the "one" table, one-to-many or one-to-one, required or optional) takes the link away and puts the new one back, and if the
+   database refuses the new one (rows that no longer fit) everything goes back exactly as it was. */
+function editRelationship(ed, f){
+  if (ed.kind === 'FK' && f.parent === ed.parent && f.kind === ed.relKind && +f.required === +ed.required){
+    design.rels[ed.child + '.' + ed.from] = {name:(f.name || '').trim(), childMin:+f.childMin || 0};
+    saveDesign();
+    return;
+  }
+  var snap = exportDb(), dsnap = JSON.stringify(design), was = dirty, logN = sqlLog.length, logWas = sqlLog.slice();
+  try {
+    if (ed.kind === 'SK') design.mn.splice(ed.idx, 1);
+    else deleteRelationship(ed.child, ed.from);
+    readSchema();
+    var r = JSON.parse(JSON.stringify(f));
+    if (ed.kind === 'FK'){ r.child = ed.child; r.fk = ed.from; }
+    addRelationship(r);
+    f.replacedSketch = r.replacedSketch;
+  } catch (e){
+    openDb(snap); design = JSON.parse(dsnap); dirty = was; sqlLog = logWas; readSchema();
+    throw e;
+  }
+}
+
 /* ---------- the Design tab ---------- */
 function blankCol(){ return {name:'', orig:null, kind:'TEXT', pk:0, notnull:false, unique:false, note:'', fk:null}; }
 function openTable(name){
@@ -1845,8 +1928,17 @@ function renderRelForm(){
     s.addEventListener('change', function(){ onchange(s.value); renderDesign(); });
     return s;
   }
-  box.append(h('div', {class:'frow'}, h('span', {class:'flab', text:'Kind'}),
-    sel(f.kind === 'MN' ? 'SK' : f.kind, [['SK', 'Sketch only: no keys yet'], ['1M', 'One-to-many, with a foreign key'], ['11', 'One-to-one, with a foreign key']], function(v){ f.kind = v; }, 'Kind of relationship')));
+  var ed = f.edit, fkEdit = !!(ed && ed.kind === 'FK');
+  if (ed) box.append(h('p', {class:'edithead', text:fkEdit ? 'Editing the relationship ' + ed.child + '.' + ed.from + ' → ' + ed.parent + '. Change what you need, then save.' : 'Editing this sketch. Change what you need, then save.'}));
+  var KINDS_ALL = [['SK', 'Sketch only: no keys yet'], ['1M', 'One-to-many, with a foreign key'], ['11', 'One-to-one, with a foreign key']];
+  var pkFk = false;
+  if (fkEdit){
+    var cch = byName(f.child), cc = cch && cch.cols.filter(function(c){ return c.name === f.fk; })[0];
+    pkFk = !!(cc && cc.pk > 0 && cch.cols.filter(function(c){ return c.pk > 0; }).length === 1);   /* the foreign key is the whole primary key: always one-to-one */
+  }
+  if (pkFk) box.append(h('div', {class:'frow'}, h('span', {class:'flab', text:'Kind'}), h('span', {text:'One-to-one (the foreign key is also the primary key)'})));
+  else box.append(h('div', {class:'frow'}, h('span', {class:'flab', text:'Kind'}),
+    sel(f.kind === 'MN' ? 'SK' : f.kind, fkEdit ? KINDS_ALL.slice(1) : KINDS_ALL, function(v){ f.kind = v; }, 'Kind of relationship')));
   if (f.kind === 'SK' || f.kind === 'MN'){
     var CARD = [['0o', 'zero or one'], ['1o', 'exactly one'], ['0m', 'zero or many'], ['1m', 'one or many']];
     box.append(h('div', {class:'frow'}, h('span', {class:'flab', text:'Tables'}), sel(f.a, names, function(v){ f.a = v; }, 'First table'), h('span', {text:'and'}), sel(f.b, names, function(v){ f.b = v; }, 'Second table')));
@@ -1856,12 +1948,16 @@ function renderRelForm(){
       sel(f.aMin + (f.aMax === 'one' ? 'o' : 'm'), CARD, function(v){ f.aMin = +v[0]; f.aMax = v[1] === 'o' ? 'one' : 'many'; }, 'Each ' + f.b + ' has'), h('span', {text:f.a})));
   } else {
     var parent = byName(f.parent), pks = parent ? parent.cols.filter(function(c){ return c.pk > 0; }) : [];
-    box.append(h('div', {class:'frow'}, h('span', {class:'flab', text:'The “one” side'}), sel(f.parent, names, function(v){ f.parent = v; f.fk = '__new__'; f.newName = ''; }, 'Parent table'),
+    box.append(h('div', {class:'frow'}, h('span', {class:'flab', text:'The “one” side'}), sel(f.parent, names, function(v){ f.parent = v; if (!fkEdit){ f.fk = '__new__'; f.newName = ''; } }, 'Parent table'),
       h('span', {class:'note', text:pks.length === 1 ? 'key: ' + pks[0].name : pks.length ? 'has a two-column key' : 'has no primary key yet'})));
-    box.append(h('div', {class:'frow'}, h('span', {class:'flab', text:f.kind === '11' ? 'The other side' : 'The “many” side'}), sel(f.child, names, function(v){ f.child = v; f.fk = '__new__'; f.newName = ''; }, 'Child table')));
+    var sideLab = f.kind === '11' ? 'The other side' : 'The “many” side';
+    if (fkEdit) box.append(h('div', {class:'frow'}, h('span', {class:'flab', text:sideLab}), h('strong', {text:f.child}),
+      h('span', {class:'note', text:'fixed: to move the link to another table, delete it and add a new one'})));
+    else box.append(h('div', {class:'frow'}, h('span', {class:'flab', text:sideLab}), sel(f.child, names, function(v){ f.child = v; f.fk = '__new__'; f.newName = ''; }, 'Child table')));
     var child = byName(f.child), opts = [['__new__', 'New column' + (pks.length === 1 ? ': ' + pks[0].name : '')]];
     if (child) child.cols.forEach(function(c){ if (!child.fks.some(function(x){ return x.from === c.name; })) opts.push([c.name, c.name + ' (' + kindLabel(c.kind) + ')']); });
-    var fkRow = h('div', {class:'frow'}, h('span', {class:'flab', text:'Foreign key in ' + f.child}), sel(f.fk, opts, function(v){ f.fk = v; }, 'Foreign key column'));
+    var fkRow = h('div', {class:'frow'}, h('span', {class:'flab', text:'Foreign key in ' + f.child}),
+      fkEdit ? h('strong', {text:f.fk}) : sel(f.fk, opts, function(v){ f.fk = v; }, 'Foreign key column'));
     if (f.fk === '__new__'){
       var nn = h('input', {type:'text', value:f.newName || (pks.length === 1 ? pks[0].name : ''), 'aria-label':'New column name', maxlength:'40'});
       nn.addEventListener('input', function(){ f.newName = nn.value.trim(); });
@@ -1883,9 +1979,13 @@ function renderRelForm(){
     : 'A sketch is drawn as a dashed line and saved with the diagram, but the database doesn’t know about it yet. It becomes real when the “many” side gets a foreign key.'}));
   var bar = h('div', {class:'row2'});
   bar.append(h('button', {class:'b primary', type:'button', onclick:function(){
-    try { addRelationship(f); dState.relForm = null; dState.msg = {err:false, text:'Relationship added. ' + relSentence(f) + (f.replacedSketch ? ' It replaces the sketch between these two tables.' : '')}; refreshAll(); }
-    catch (e){ dState.msg = {err:true, text:e.message}; renderDesign(); }
-  }}, 'Create relationship'));
+    try {
+      if (ed){ editRelationship(ed, f); dState.relForm = null; dState.msg = {err:false, text:'Relationship updated. ' + relSentence(f) + (f.replacedSketch ? ' It replaces the sketch between these two tables.' : '')}; }
+      else { addRelationship(f); dState.relForm = null; dState.msg = {err:false, text:'Relationship added. ' + relSentence(f) + (f.replacedSketch ? ' It replaces the sketch between these two tables.' : '')}; }
+      refreshAll();
+    }
+    catch (e){ dState.msg = {err:true, text:e.message}; if (ed) refreshAll(); else renderDesign(); }
+  }}, ed ? 'Save changes' : 'Create relationship'));
   bar.append(h('button', {class:'b', type:'button', onclick:function(){ dState.relForm = null; dState.msg = null; renderDesign(); }}, 'Cancel'));
   box.append(bar);
   return box;
@@ -1916,9 +2016,17 @@ function renderRelList(){
       } catch (e){ dState.arm = null; dState.msg = {err:true, text:e.message}; renderDesign(); }
     }}, armed ? 'Click again to delete' : 'Delete');
     if (!it.editable) del.disabled = true;
+    var edit = h('button', {class:'mini', type:'button', onclick:function(){
+      var pre = it.kind === 'SK'
+        ? {kind:'SK', a:it.a, b:it.b, aMin:it.aMin, bMin:it.bMin, aMax:it.aMax, bMax:it.bMax, name:it.name, edit:{kind:'SK', idx:it.idx}}
+        : {kind:it.kind, parent:it.parent, child:it.child, fk:it.from, required:it.required, childMin:it.childMin, name:it.name,
+           edit:{kind:'FK', child:it.child, from:it.from, parent:it.parent, relKind:it.kind, required:it.required}};
+      dState.relForm = defaultRel(pre); dState.arm = null; dState.msg = null; dState.table = null; dState.draft = null; dState.scrollRel = true; renderDesign();
+    }}, 'Edit');
+    if (!it.editable) edit.disabled = true;
     var how = it.kind === 'SK' ? (it.aMax === 'many' && it.bMax === 'many' ? 'many-to-many sketch: needs a composite entity' : 'sketch: no foreign key yet') : it.child + '.' + it.from + ' → ' + it.parent + '.' + it.to;
     ul.append(h('li', {class:it.kind === 'SK' ? 'mnitem' : ''}, h('div', null, h('strong', {text:(it.name ? '“' + it.name + '” · ' : '')}), relSentence(it)),
-      h('div', {class:'how'}, h('span', {text:how}), del)));
+      h('div', {class:'how'}, h('span', {text:how}), h('span', {class:'acts'}, edit, del))));
   });
   return ul;
 }
@@ -1943,7 +2051,7 @@ function renderDesign(){
     if (schema.length < 1){ dState.msg = {err:true, text:'Create at least one table first.'}; renderDesign(); return; }
     dState.relForm = defaultRel(); dState.msg = null; renderDesign();
   }}, '+ New relationship')));
-  if (dState.relForm) box.append(renderRelForm());
+  if (dState.relForm){ var rf = renderRelForm(); box.append(rf); if (dState.scrollRel){ dState.scrollRel = false; try { rf.scrollIntoView({block:'nearest'}); } catch(e){} } }
   var m = msgEl(); if (m && !dState.table) box.append(m);
   box.append(h('details', {class:'logbox'}, h('summary', {text:'SQL the builder ran in this session (' + sqlLog.length + ')'}),
     h('pre', {class:'log', text:sqlLog.length ? sqlLog.join('\n\n') : 'Nothing yet.'})));
@@ -2119,9 +2227,11 @@ function selfTest(){
   tryRec('Column meanings show (hover text)', function(){
     var el = document.querySelector('.tbox .col.has-note'); return [!!el, el ? el.getAttribute('title') : 'none'];
   });
-  tryRec('Run button runs the starter query', function(){
-    loadBuiltIn('bluff'); $('#sql').value = BUILTIN.bluff.starter; $('#run').click();
-    var txt = $('#results').textContent; return [/1 row/.test(txt) && /1060/.test(txt), txt.slice(0, 60)];
+  tryRec('The query box starts with one comment line; the Run button runs a typed query', function(){
+    try { localStorage.removeItem('sqllab:query:bluff'); } catch(e){}
+    loadBuiltIn('bluff'); var start = $('#sql').value;
+    $('#sql').value = 'SELECT *\nFROM SalesOrders\nWHERE OrderID = 1060;'; $('#run').click();
+    var txt = $('#results').textContent; return [start === HINT && start.split('\n').length === 1 && /1 row/.test(txt) && /1060/.test(txt), start + ' | ' + txt.slice(0, 40)];
   });
   tryRec('Numbers display cleanly (0.1 + 0.2 = 0.3)', function(){
     clickRun('SELECT 0.1 + 0.2 AS x;'); var c = $('#results td.num'); return [c && c.textContent === '0.3', c && c.textContent];
@@ -2162,11 +2272,25 @@ function selfTest(){
     tryRec('Open a saved database file (FileReader)', function(){
       loadFile(new Uint8Array(fr.result), 'my-copy-check.db');
       var n = one('SELECT COUNT(*) FROM Customers');
-      return [n === 25 && $('#dbname').textContent === 'my-copy-check.db' && $('#dbpick').value === 'file', n + ' customers, label ' + $('#dbname').textContent];
+      return [n === 25 && $('#dbname').textContent === 'my-copy-check.db' && /^f\d+$/.test($('#dbpick').value), n + ' customers, label ' + $('#dbname').textContent];
     });
     tryRec('A file that is not a database is refused, current one kept', function(){
       var threw = false; try { loadFile(new Uint8Array([104,101,108,108,111,32,119,111,114,108,100,32,116,104,105,115,32,105,115,32,110,111,116]), 'bad.txt'); } catch(e){ threw = true; }
       var n = one('SELECT COUNT(*) FROM Customers'); return [threw && n === 25, 'refused ' + threw + ', still ' + n + ' customers'];
+    });
+    tryRec('Opening another file keeps the first one open, unsaved changes included', function(){
+      var first = curSlot, firstId = first.id;
+      db.run("UPDATE Customers SET City = 'Zed' WHERE CustomerID = 1"); dirty = true;
+      loadFile(new Uint8Array(fr.result), 'second-check.db');
+      var second = curSlot, secondCity = one('SELECT City FROM Customers WHERE CustomerID = 1');
+      var opts = Array.prototype.map.call($('#dbpick').options, function(o){ return o.value; });
+      var starter = $('#sql').value === HINT;
+      switchTo(first);
+      var backCity = one('SELECT City FROM Customers WHERE CustomerID = 1'), backDirty = dirty && curSlot.id === firstId;
+      switchTo(second); switchTo(first);
+      var ok = secondCity !== 'Zed' && backCity === 'Zed' && backDirty && starter && opts.indexOf(firstId) >= 0 && opts.indexOf(second.id) >= 0 && /^-- /.test(HINT);
+      dropSlot(second); renderPick(); dirty = false; db.run("UPDATE Customers SET City = (SELECT City FROM Customers WHERE CustomerID = 2) WHERE CustomerID = 1");
+      return [ok, 'second file showed ' + secondCity + ', first file back with ' + backCity + ', unsaved ' + backDirty + ', one-comment starter ' + starter + ', list ' + opts.join(',')];
     });
     tryRec('Switch to the new database and build tables', function(){
       loadBuiltIn('new');
@@ -2192,6 +2316,21 @@ function selfTest(){
         .forEach(function(q){ try { db.run(q); } catch(e){ bad++; } });
       db.run("INSERT INTO Boat (Built, Motor, OwnerID) VALUES ('2026-11-23', 1, 1)");
       return [bad === 4, bad + ' of 4 bad rows refused'];
+    });
+    tryRec('Design tab: edit a relationship; an edit the rows refuse changes nothing', function(){
+      var ed = {kind:'FK', child:'Boat', from:'OwnerID', parent:'Owner', relKind:'1M', required:1};
+      editRelationship(ed, {kind:'1M', parent:'Owner', child:'Boat', fk:'OwnerID', required:0, childMin:1, name:'sails'}); refreshAll();
+      var nn = one("SELECT \"notnull\" FROM pragma_table_info('Boat') WHERE name = 'OwnerID'"), fk = one("SELECT \"table\" FROM pragma_foreign_key_list('Boat')"), named = design.rels['Boat.OwnerID'].name;
+      db.run("INSERT INTO Boat (Built, Motor, OwnerID) VALUES ('2026-11-24', 0, 1)");
+      var refused = false;
+      try { editRelationship({kind:'FK', child:'Boat', from:'OwnerID', parent:'Owner', relKind:'1M', required:0}, {kind:'11', parent:'Owner', child:'Boat', fk:'OwnerID', required:0, childMin:0, name:'sails'}); } catch(e){ refused = true; }
+      refreshAll();
+      var fk2 = one("SELECT \"table\" FROM pragma_foreign_key_list('Boat')"), uq = db.exec("SELECT COUNT(*) FROM pragma_index_list('Boat') WHERE \"unique\" = 1 AND origin = 'u'")[0].values[0][0], rowsN = one('SELECT COUNT(*) FROM Boat');
+      db.run("DELETE FROM Boat WHERE Built = '2026-11-24'");
+      editRelationship({kind:'FK', child:'Boat', from:'OwnerID', parent:'Owner', relKind:'1M', required:0}, {kind:'1M', parent:'Owner', child:'Boat', fk:'OwnerID', required:1, childMin:0, name:'owns'}); refreshAll();
+      var nn2 = one("SELECT \"notnull\" FROM pragma_table_info('Boat') WHERE name = 'OwnerID'");
+      return [nn === 0 && fk === 'Owner' && named === 'sails' && refused && fk2 === 'Owner' && uq === 0 && rowsN === 2 && nn2 === 1 && design.rels['Boat.OwnerID'].name === 'owns',
+        'optional ' + (nn === 0) + ', named ' + named + ', one-to-one refused ' + refused + ', link kept ' + fk2 + ', unique ' + uq + ', rows ' + rowsN + ', back to required ' + (nn2 === 1)];
     });
     tryRec('Design tab: rename a table and its key, rows and links kept', function(){
       saveTable('Owner', {name:'Owners', cols:[{name:'OwnerNo', orig:'OwnerID', kind:'INTEGER', pk:1}, {name:'OwnerName', orig:'OwnerName', kind:'TEXT', notnull:true}]});
@@ -2232,6 +2371,7 @@ function selfTest(){
     loadBuiltIn('bluff'); select('rel'); dirty = false;
     try { localStorage.removeItem('sqllab:query:bluff'); localStorage.removeItem('sqllab:query:new'); localStorage.removeItem('sqllab:query:file'); } catch(e){}
     $('#sql').value = BUILTIN.bluff.starter;
+    renderPick();
     show();
   };
   fr.readAsArrayBuffer(new Blob([saved]));
